@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from alcovia_tools.store import DataStore
 from alcovia_tools.tools import execute_tool
 
@@ -220,3 +222,28 @@ def test_action_tools_auth_not_found_and_validation_edges(tmp_path):
         {"student_id": "ST009", "reason": "mentor_change", "summary": ""},
     )
     assert r_bad_summary["ok"] is False and r_bad_summary["error"]["code"] == "invalid_request"
+
+
+def test_reschedule_session_does_not_mutate_state_if_append_action_fails(tmp_path, monkeypatch):
+    store = DataStore(data_dir="data", log_path=tmp_path / "actions_log.jsonl")
+    orig_start = store.sessions["S005"]["start"]
+    orig_start_dt = store.sessions["S005"]["start_dt"]
+    orig_counts = dict(store.reschedule_counts)
+
+    def fail_append(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(store, "append_action", fail_append)
+
+    with pytest.raises(OSError, match="disk full"):
+        execute_tool(
+            store,
+            "reschedule_session",
+            "P014",
+            "parent",
+            {"session_id": "S005", "new_datetime": "2026-12-28T17:30:00+05:30"},
+        )
+
+    assert store.sessions["S005"]["start"] == orig_start
+    assert store.sessions["S005"]["start_dt"] == orig_start_dt
+    assert store.reschedule_counts == orig_counts

@@ -309,10 +309,10 @@ def _handle_reschedule_session(
                     f"Requested time conflicts with existing session {other['session_id']}.",
                 )
 
-        session["start_dt"] = new_dt
-        session["start"] = new_dt.isoformat()
-        store.reschedule_counts[month_key] = store.reschedule_counts.get(month_key, 0) + 1
-        payload = _format_session(session)
+        candidate = dict(session)
+        candidate["start_dt"] = new_dt
+        candidate["start"] = new_dt.isoformat()
+        payload = _format_session(candidate)
         store.append_action(
             tool="reschedule_session",
             caller_id=caller.caller_id,
@@ -320,6 +320,9 @@ def _handle_reschedule_session(
             args={"session_id": session_id, "new_datetime": new_dt.isoformat()},
             result={"session": payload},
         )
+        session["start_dt"] = new_dt
+        session["start"] = new_dt.isoformat()
+        store.reschedule_counts[month_key] = store.reschedule_counts.get(month_key, 0) + 1
         return {"session": payload}
 
 
@@ -528,6 +531,12 @@ TOOL_SPECS: list[dict[str, Any]] = [
 ]
 
 
+_ALLOWED_ARGS: dict[str, frozenset[str]] = {
+    spec["name"]: frozenset(spec["input_schema"]["properties"].keys())
+    for spec in TOOL_SPECS
+}
+
+
 def get_tool_definitions() -> list[dict[str, Any]]:
     """Return the tool catalog for GET /tools."""
     return TOOL_SPECS
@@ -552,6 +561,12 @@ def execute_tool(
 
     try:
         caller = resolve_caller(store, caller_id, role)
+        unexpected = sorted(str(key) for key in (set(args.keys()) - _ALLOWED_ARGS[tool_name]))
+        if unexpected:
+            raise ToolError(
+                "invalid_request",
+                f"Unexpected argument(s) for {tool_name}: {', '.join(unexpected)}",
+            )
         data = handler(store, caller, args)
         return ok_response(data)
     except ToolError as exc:

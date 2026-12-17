@@ -166,3 +166,38 @@ def test_read_tool_definitions_and_validation_envelopes(tmp_path):
             "status",
             "summary",
         }
+
+
+def test_unknown_args_rejected_by_additional_properties(tmp_path):
+    store = DataStore(data_dir="data", log_path=tmp_path / "actions.jsonl")
+
+    res = execute_tool(
+        store,
+        "get_progress",
+        "ST012",
+        "teen",
+        {"student_id": "ST012", "start_date": "2026-12-01"},
+    )
+    assert res["ok"] is False
+    assert res["error"]["code"] == "invalid_request"
+    assert "start_date" in res["error"]["message"]
+
+    res_list = execute_tool(store, "list_students", "C02", "coach", {"extra": "value"})
+    assert res_list["ok"] is False
+    assert res_list["error"]["code"] == "invalid_request"
+    assert "extra" in res_list["error"]["message"]
+
+    res_resched = execute_tool(
+        store,
+        "reschedule_session",
+        "P014",
+        "parent",
+        {
+            "session_id": "S005",
+            "new_datetime": "2026-12-28T17:30:00+05:30",
+            "reason": "busy",
+        },
+    )
+    assert res_resched["ok"] is False
+    assert res_resched["error"]["code"] == "invalid_request"
+    assert "reason" in res_resched["error"]["message"]

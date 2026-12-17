@@ -29,7 +29,7 @@ HTTP tool service for the Alcovia assistant (`server.py` + `alcovia_tools/`), im
 
 ## Assumptions & Design Decisions
 
-- **Centralized Authorization (`alcovia_tools/auth.py`):** Every tool resolves `caller_id` + `role` first and enforces student ownership before accessing records. Unauthorized or cross-user IDs return `forbidden` rather than `not_found` to prevent ID enumeration.
+- **Centralized Authorization (`alcovia_tools/auth.py`):** Every tool resolves `caller_id` + `role` first and enforces student ownership before accessing records. Unauthorized or unknown `caller_id`/`student_id` lookups return `forbidden` rather than `not_found` to prevent student ID enumeration, while unknown `session_id`s in `reschedule_session` return `not_found`.
 - **PII & Internal Field Filtering:** `internal_note`, `mentor_id`, `parent_ids`, and `phone` are omitted from tool responses to match `sample_calls.json` and avoid leaking internal/PII fields.
 - **Conservative FAQ Matching:** `search_faqs` requires meaningful token coverage against non-stopword query terms so unrelated or unsupported queries return `[]` rather than guessing.
 - **Rescheduling Rules (`reschedule_session`):** Rejects date-only `new_datetime` values with `needs_clarification`; requires explicit ISO-8601 time + timezone offset; enforces >=12h notice from `meta.now`, max 3 reschedules per student per calendar month, winter break blackout (`2026-12-30` through `2027-01-03` IST), and student/mentor schedule overlap checks.

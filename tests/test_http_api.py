@@ -1,3 +1,4 @@
+import socket
 import requests
 
 
@@ -85,3 +86,89 @@ def test_http_error_edges(base_url):
     )
     assert nested_post.status_code == 404
     assert nested_post.json()["error"]["code"] == "not_found"
+
+
+def test_keep_alive_session_after_reset_and_post_errors(base_url, tmp_path):
+    log_file = tmp_path / "actions_log.jsonl"
+    with requests.Session() as sess:
+        act = sess.post(
+            f"{base_url}/tools/log_feedback",
+            json={
+                "caller_id": "ST010",
+                "role": "teen",
+                "args": {"student_id": "ST010", "text": "Great mentor"},
+            },
+            timeout=5,
+        )
+        assert act.status_code == 200
+        assert act.json()["ok"] is True
+        assert log_file.read_text(encoding="utf-8").strip() != ""
+
+        reset_resp = sess.post(f"{base_url}/reset", json={}, timeout=5)
+        assert reset_resp.status_code == 200
+        assert reset_resp.json() == {"ok": True, "data": {"reset": True}}
+        assert log_file.read_text(encoding="utf-8") == ""
+
+        listed = sess.post(
+            f"{base_url}/tools/list_sessions",
+            json={"caller_id": "P014", "role": "parent", "args": {"student_id": "ST014"}},
+            timeout=5,
+        )
+        assert listed.status_code == 200
+        assert listed.json()["ok"] is True
+
+        unknown_tool = sess.post(
+            f"{base_url}/tools/unknown",
+            json={"caller_id": "C01", "role": "coach", "args": {}},
+            timeout=5,
+        )
+        assert unknown_tool.status_code == 404
+        assert unknown_tool.json()["error"]["code"] == "not_found"
+
+        tools = sess.get(f"{base_url}/tools", timeout=5)
+        assert tools.status_code == 200
+        assert len(tools.json()["tools"]) == 8
+
+        nested = sess.post(
+            f"{base_url}/tools/a/b",
+            json={"caller_id": "C01", "role": "coach", "args": {}},
+            timeout=5,
+        )
+        assert nested.status_code == 404
+        assert nested.json()["error"]["code"] == "not_found"
+
+        tools_after_nested = sess.get(f"{base_url}/tools", timeout=5)
+        assert tools_after_nested.status_code == 200
+        assert len(tools_after_nested.json()["tools"]) == 8
+
+        unknown_ep = sess.post(f"{base_url}/unknown_endpoint", json={"a": 1}, timeout=5)
+        assert unknown_ep.status_code == 404
+
+        tools_after_unknown_ep = sess.get(f"{base_url}/tools", timeout=5)
+        assert tools_after_unknown_ep.status_code == 200
+        assert len(tools_after_unknown_ep.json()["tools"]) == 8
+
+
+def test_reset_rejects_invalid_and_negative_content_length(base_url):
+    host_port = base_url.split("://", 1)[1]
+    host, port_str = host_port.split(":", 1)
+    port = int(port_str)
+
+    for bad_len in ("-5", "not-an-int"):
+        with socket.create_connection((host, port), timeout=5) as sock:
+            req = (
+                f"POST /reset HTTP/1.1\r\n"
+                f"Host: {host}:{port}\r\n"
+                f"Content-Length: {bad_len}\r\n"
+                f"\r\n"
+            ).encode("ascii")
+            sock.sendall(req)
+            raw = b""
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                raw += chunk
+        header_text, _, body_text = raw.decode("utf-8").partition("\r\n\r\n")
+        assert header_text.startswith("HTTP/1.1 400")
+        assert "invalid_request" in body_text
