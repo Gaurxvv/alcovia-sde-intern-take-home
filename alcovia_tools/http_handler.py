@@ -61,20 +61,16 @@ class ToolHTTPHandler(BaseHTTPRequestHandler):
             self.close_connection = True
         return raw
 
-    def _read_json_body(self) -> dict[str, Any] | None:
-        raw = self._drain_body()
-        if raw is None:
-            return None
+    def _parse_json_body(self, raw: bytes) -> dict[str, Any] | None:
+        """Decode and validate an already-drained request body as a JSON object."""
         if not raw:
             return {}
         try:
             parsed = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
-            self.close_connection = True
             self._send_json(400, err_response("invalid_request", "Request body must be valid JSON."))
             return None
         if not isinstance(parsed, dict):
-            self.close_connection = True
             self._send_json(400, err_response("invalid_request", "Request body must be a JSON object."))
             return None
         return parsed
@@ -89,10 +85,11 @@ class ToolHTTPHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
         store: DataStore = self.server.store  # type: ignore[attr-defined]
+        raw = self._drain_body()
+        if raw is None:
+            return
 
         if path == "/reset":
-            if self._drain_body() is None:
-                return
             store.reset()
             self._send_json(200, ok_response({"reset": True}))
             return
@@ -100,10 +97,9 @@ class ToolHTTPHandler(BaseHTTPRequestHandler):
         if path.startswith("/tools/") and len(path) > len("/tools/"):
             tool_name = path[len("/tools/"):]
             if "/" in tool_name:
-                self.close_connection = True
                 self._send_json(404, err_response("not_found", f"Unknown endpoint: {path}"))
                 return
-            body = self._read_json_body()
+            body = self._parse_json_body(raw)
             if body is None:
                 return
             result = execute_tool(
@@ -123,7 +119,6 @@ class ToolHTTPHandler(BaseHTTPRequestHandler):
             self._send_json(200, result)
             return
 
-        self.close_connection = True
         self._send_json(404, err_response("not_found", f"Unknown endpoint: {path}"))
 
 
