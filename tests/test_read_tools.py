@@ -119,13 +119,13 @@ def test_read_tool_definitions_and_validation_envelopes(tmp_path):
     store = DataStore(data_dir="data", log_path=tmp_path / "actions.jsonl")
 
     defs = get_tool_definitions()
-    assert [d["name"] for d in defs] == [
+    assert {
         "list_students",
         "get_roadmap",
         "list_sessions",
         "get_progress",
         "search_faqs",
-    ]
+    }.issubset({d["name"] for d in defs})
     for spec in defs:
         assert spec["description"]
         assert spec["input_schema"]["type"] == "object"

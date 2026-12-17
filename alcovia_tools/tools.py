@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import re
+from datetime import timedelta
 from typing import Any, Callable
 
 from alcovia_tools.auth import Caller, authorize_student, resolve_caller
 from alcovia_tools.errors import ToolError, err_response, ok_response
-from alcovia_tools.store import DataStore, parse_iso_date
+from alcovia_tools.store import DataStore, parse_iso_date, parse_iso_datetime
 
 _STOPWORDS = frozenset(
     {
@@ -214,12 +215,174 @@ def _handle_search_faqs(
     return {"results": results}
 
 
+_DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_WINTER_BREAK_START = (2026, 12, 30)
+_WINTER_BREAK_END = (2027, 1, 3)
+
+
+def _is_winter_break(dt_ist: Any) -> bool:
+    """Return True if dt_ist falls within the inclusive winter break blackout."""
+    d = (dt_ist.year, dt_ist.month, dt_ist.day)
+    return _WINTER_BREAK_START <= d <= _WINTER_BREAK_END
+
+
+def _require_non_empty_str(value: Any, field_name: str) -> str:
+    """Validate that an argument is a non-empty string and return it stripped."""
+    if not isinstance(value, str) or not value.strip():
+        raise ToolError("invalid_request", f"{field_name} must be a non-empty string.")
+    return value.strip()
+
+
+def _handle_reschedule_session(
+    store: DataStore, caller: Caller, args: dict[str, Any]
+) -> dict[str, Any]:
+    """Reschedule an upcoming session while enforcing notice, blackout, limit, and conflict rules."""
+    session_id = _require_non_empty_str(args.get("session_id"), "session_id").upper()
+    new_dt_raw = args.get("new_datetime")
+
+    with store.lock:
+        session = store.sessions.get(session_id)
+        if session is None:
+            raise ToolError("not_found", f"Session {session_id} was not found.")
+
+        authorize_student(store, caller, session["student_id"])
+        sid = session["student_id"]
+
+        if session["status"] != "scheduled" or session["start_dt"] <= store.now:
+            raise ToolError(
+                "invalid_request",
+                f"Session {session_id} cannot be rescheduled because it is {session['status']} or already in the past.",
+            )
+
+        if session["start_dt"] - store.now < timedelta(hours=12):
+            raise ToolError(
+                "invalid_request",
+                "Sessions can only be rescheduled with at least 12 hours' notice.",
+            )
+
+        if not isinstance(new_dt_raw, str) or not new_dt_raw.strip():
+            raise ToolError(
+                "invalid_request",
+                "new_datetime must be a non-empty ISO-8601 datetime string.",
+            )
+        if _DATE_ONLY_RE.match(new_dt_raw.strip()):
+            raise ToolError(
+                "needs_clarification",
+                "new_datetime includes a date without a time or timezone; please specify the exact time.",
+            )
+        try:
+            new_dt = parse_iso_datetime(new_dt_raw)
+        except ValueError as exc:
+            raise ToolError("invalid_request", str(exc)) from exc
+
+        if new_dt <= store.now:
+            raise ToolError("invalid_request", "new_datetime must be in the future.")
+        if new_dt - store.now < timedelta(hours=12):
+            raise ToolError(
+                "invalid_request",
+                "New session time must be at least 12 hours from now.",
+            )
+        if _is_winter_break(new_dt):
+            raise ToolError(
+                "invalid_request",
+                "No sessions can be scheduled during the winter break (30 December to 3 January).",
+            )
+
+        month_key = (sid, store.now.strftime("%Y-%m"))
+        if store.reschedule_counts.get(month_key, 0) >= 3:
+            raise ToolError(
+                "invalid_request",
+                "Monthly reschedule limit (3 per month) has been reached for this student.",
+            )
+
+        new_end = new_dt + timedelta(minutes=session["duration_min"])
+        for other in store.sessions.values():
+            if other["session_id"] == session_id or other["status"] != "scheduled":
+                continue
+            if other["student_id"] != sid and other["mentor_id"] != session["mentor_id"]:
+                continue
+            other_start = other["start_dt"]
+            other_end = other_start + timedelta(minutes=other["duration_min"])
+            if new_dt < other_end and other_start < new_end:
+                raise ToolError(
+                    "invalid_request",
+                    f"Requested time conflicts with existing session {other['session_id']}.",
+                )
+
+        session["start_dt"] = new_dt
+        session["start"] = new_dt.isoformat()
+        store.reschedule_counts[month_key] = store.reschedule_counts.get(month_key, 0) + 1
+        payload = _format_session(session)
+        store.append_action(
+            tool="reschedule_session",
+            caller_id=caller.caller_id,
+            role=caller.role,
+            args={"session_id": session_id, "new_datetime": new_dt.isoformat()},
+            result={"session": payload},
+        )
+        return {"session": payload}
+
+
+def _handle_escalate_to_coach(
+    store: DataStore, caller: Caller, args: dict[str, Any]
+) -> dict[str, Any]:
+    """Create and log an internal follow-up task for the student's assigned coach."""
+    student = authorize_student(store, caller, args.get("student_id"))
+    reason = _require_non_empty_str(args.get("reason"), "reason")
+    summary = _require_non_empty_str(args.get("summary"), "summary")
+
+    with store.lock:
+        task = {
+            "task_id": store.next_task_id(),
+            "student_id": student["student_id"],
+            "coach_id": student["coach_id"],
+            "reason": reason,
+        }
+        store.append_action(
+            tool="escalate_to_coach",
+            caller_id=caller.caller_id,
+            role=caller.role,
+            args={
+                "student_id": student["student_id"],
+                "reason": reason,
+                "summary": summary,
+            },
+            result={"task": task},
+        )
+        return {"task": task}
+
+
+def _handle_log_feedback(
+    store: DataStore, caller: Caller, args: dict[str, Any]
+) -> dict[str, Any]:
+    """Validate and persist feedback or a complaint for an authorized student."""
+    student = authorize_student(store, caller, args.get("student_id"))
+    text = _require_non_empty_str(args.get("text"), "text")
+
+    with store.lock:
+        feedback = {
+            "feedback_id": store.next_feedback_id(),
+            "student_id": student["student_id"],
+        }
+        store.append_action(
+            tool="log_feedback",
+            caller_id=caller.caller_id,
+            role=caller.role,
+            args={"student_id": student["student_id"], "text": text},
+            result={"feedback": feedback},
+        )
+        return {"feedback": feedback}
+
+
 _TOOL_HANDLERS: dict[str, Callable[[DataStore, Caller, dict[str, Any]], dict[str, Any]]] = {
     "list_students": _handle_list_students,
     "get_roadmap": _handle_get_roadmap,
     "list_sessions": _handle_list_sessions,
     "get_progress": _handle_get_progress,
     "search_faqs": _handle_search_faqs,
+    "reschedule_session": _handle_reschedule_session,
+    "escalate_to_coach": _handle_escalate_to_coach,
+    "log_feedback": _handle_log_feedback,
 }
 
 TOOL_SPECS: list[dict[str, Any]] = [
@@ -307,6 +470,58 @@ TOOL_SPECS: list[dict[str, Any]] = [
                 "query": {"type": "string", "description": "Natural-language question or keywords."}
             },
             "required": ["query"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "reschedule_session",
+        "description": (
+            "Move an upcoming scheduled session to a new ISO-8601 datetime with timezone offset. "
+            "Enforces 12-hour notice, up to 3 reschedules per student per month, winter break blackout (30 Dec - 3 Jan), "
+            "and mentor/student schedule conflict checks. Refuses past or cancelled sessions."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "session_id": {"type": "string", "description": "Session ID such as 'S005'."},
+                "new_datetime": {
+                    "type": "string",
+                    "description": "New ISO-8601 datetime with timezone offset, e.g. '2026-12-28T17:30:00+05:30'.",
+                },
+            },
+            "required": ["session_id", "new_datetime"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "escalate_to_coach",
+        "description": (
+            "Create an internal follow-up task for the student's assigned guidance coach "
+            "(for example mentor changes, programme pauses, billing issues, or sensitive concerns)."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "student_id": {"type": "string", "description": "Student ID such as 'ST009'."},
+                "reason": {"type": "string", "description": "Short category/reason such as 'mentor_change'."},
+                "summary": {"type": "string", "description": "Clear summary of the issue for the coach."},
+            },
+            "required": ["student_id", "reason", "summary"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "log_feedback",
+        "description": (
+            "Record feedback or a complaint from a teen, parent, or coach for a specific student."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "student_id": {"type": "string", "description": "Student ID such as 'ST010'."},
+                "text": {"type": "string", "description": "Feedback or complaint text."},
+            },
+            "required": ["student_id", "text"],
             "additionalProperties": False,
         },
     },
